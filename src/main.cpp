@@ -25,7 +25,7 @@
 // TIME SETTINGS
 #define MY_TIMEZONE "America/New_York"               // <<<<<<< use Olson format: https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
 
-#define VERSION "Ver 0.4 build 2026.08.1"
+#define VERSION "Ver 0.5 build 2026.08.2"
 
 // GPIO PIN DEFINITIONS
 #define BUILT_IN_LED_PIN 21                         // yellow - link status, ACTIVE LOW
@@ -55,6 +55,8 @@
 #define GPM_HIST_BIN_WIDTH 0.25f                     // GPM histogram resolution
 #define GPM_HIST_BINS 600                            // 0.25 GPM bins across 0-150 GPM; median is taken over the whole run
                                                      // range must exceed any real reading - samples above it clamp into the top bin and skew the median
+#define PSI_HIST_BIN_WIDTH 0.5f                      // PSI histogram resolution
+#define PSI_HIST_BINS 200                            // 0.5 PSI bins across 0-100 PSI, matching MAX_PRESSURE - same clamping caveat as above
 #define HEARTBEAT_SECS 1800                          // seconds between wellness check-in publishes
 #define VALVE_AC_SAMPLE_MS 25                        // valve sense window - must exceed one mains cycle (16.7ms @ 60Hz) to bridge 24VAC zero crossings
 #define VALVE_POLL_INTERVAL_MS 1000                  // idle valve-change logging; keeps VALVE_AC_SAMPLE_MS out of the hot loop
@@ -93,7 +95,7 @@
 #define IRRIG_TOTAL_GALS_ALL_ZONES_TOPIC "irrig_leak/report/tot_gals_all_zones"
 #define IRRIG_VALVES_OFF_LEAK_TOPIC "irrig_leak/report/valve_leak"  // flow sensed when all valves are off & there should be none
 #define IRRIG_GPM_TOPIC_PREFIX "irrig_leak/report/median_gpm_zone"  // valve/zone number is appended to the end to create the complete topic
-#define IRRIG_PSI_TOPIC_PREFIX "irrig_leak/report/avg_psi_zone"  // valve/zone number is appended to the end to create the complete topic
+#define IRRIG_PSI_TOPIC_PREFIX "irrig_leak/report/median_psi_zone"  // valve/zone number is appended to the end to create the complete topic
 #define IRRIG_RUN_DURATION_TOPIC_PREFIX "irrig_leak/report/run_dur_zone"  // valve/zone number is appended to the end to create the complete topic
 
 #define READ_TEMPERATURE 1  // pass to readPressureSensor() to return temperature
@@ -105,7 +107,7 @@ struct ZoneSummary
   unsigned int measuredZoneGallons;
   float medianGPM;
   float maxGPM;
-  float averagePSI;
+  float medianPSI;
   float maxPSI;
   float minPSI;
   float waterTemperature;
@@ -126,6 +128,7 @@ int valveThisFlowPulse = 0, valveLastFlowPulse = -1;
 unsigned long lastReconnectAttempt = 0;
 unsigned long lastLinkRetryMs = 0;         // rate limit for the runtime reconnect path in loop()
 bool flowPinWasLow = false;                // previous flow input level, for falling-edge detection
+                                           // seeded from the real pin at the end of setup() - see there
 unsigned long lastValvePollMs = 0;         // rate limit for the idle valve-change diagnostic
 unsigned long pressureLastRead = 0, lastPressErrReport = 0;
 unsigned long millisStart = 0, millisPrev = 0;
@@ -136,15 +139,16 @@ unsigned long zoneStartMs = 0;
 float sensorPSI = 0;
 float sensorTempC = 0;
 
-float avgPressure, maxPressure, minPressure, currentPressure, runningTotPressure = 0;
-unsigned int validPressureReadCount = 0;
+float maxPressure, minPressure, currentPressure, zoneMedianPSI;
 float instantGPM = 0, zoneMedianGPM, maxGPM;
 
-// GPM histogram for the current zone. A median over the whole run needs unbounded storage
-// if kept as samples, so bin instead: fixed 1200 bytes, and unlike a ring buffer of recent
-// pulses it does not quietly redefine "average GPM" as "recent GPM".
+// Per-zone histograms for the current zone. A median over the whole run needs unbounded
+// storage if kept as samples, so bin instead: fixed 1200 + 400 bytes, and unlike a ring
+// buffer of recent pulses it does not quietly redefine "average" as "recent".
 uint16_t gpmHistogram[GPM_HIST_BINS];
 unsigned int gpmSampleCount = 0;
+uint16_t psiHistogram[PSI_HIST_BINS];
+unsigned int psiSampleCount = 0;
 
 bool leakAlertSent = false;           // interim alert fires once per session
 
@@ -226,6 +230,21 @@ void setup()
   mqttClient.publish(IRRIG_IDLE_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str(), true);
   LOG("%s MQTT SENT: %s/%s\n", myTZ.dateTime("[H:i:s.v]").c_str(), IRRIG_IDLE_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str());
   sendPressureSensorStatus();
+
+  // Seed the flow edge detector from the line's ACTUAL resting state before the first loop pass.
+  // The magnet often comes to rest parked on the reed switch when flow stops, so this input can
+  // already be LOW at boot; with flowPinWasLow left at its false initializer that reads as a
+  // falling edge and fabricates a phantom gallon, which starts a session and publishes an
+  // all-zero report 90s later - overwriting good retained data in Home Assistant.
+  //
+  // Read here at the END of setup rather than beside pinMode(): by this point WiFi and MQTT have
+  // taken seconds, so the external pullup and the LS18-P are long settled. The tradeoff is that a
+  // pulse arriving DURING setup is absorbed into the seed and not counted, costing one gallon in
+  // the rare case of a reboot mid-irrigation. A guaranteed phantom report on every reboot with a
+  // parked magnet is the worse of the two.
+  flowPinWasLow = (digitalRead(FLOW_SENSOR_BLUE_PIN) == LOW);
+  LOG("Flow input seeded %s%s\n", flowPinWasLow ? "LOW" : "HIGH",
+      flowPinWasLow ? " (magnet parked on the reed switch - normal)" : "");
 
   lastHeartbeatMs = millis();
   LOG("\nSetup complete. Entering main loop.\n");
@@ -386,13 +405,6 @@ void loop()
     flowLedOffMs = millis() + FLOW_PULSE_LED_MS;          // updateLEDs() turns it back off
 
     currentPressure = readPressureSensor(READ_PRESSURE);
-    if (currentPressure != PRESSURE_SENSOR_INVALID)
-    {
-      if (maxPressure == PRESSURE_SENSOR_INVALID || maxPressure < currentPressure)
-        maxPressure = currentPressure;
-      if (minPressure == PRESSURE_SENSOR_INVALID || minPressure > currentPressure)
-        minPressure = currentPressure;
-    }
     valveThisFlowPulse = getActiveValve();
 
     if (valveThisFlowPulse != valveLastFlowPulse)  // zone has changed
@@ -408,33 +420,31 @@ void loop()
       }
       zoneStartMs = millis();
       resetGPMHistogram();
+      resetPSIHistogram();
       // The interval into this pulse spans the valve changeover, not flow through the new
       // zone - it produced 4 GPM from a 14s gap and 94 GPM from a 637ms one. Clearing
       // millisPrev makes this pulse contribute gallons but no rate sample, exactly as the
       // first pulse of a session already does.
       millisPrev = 0;
-      validPressureReadCount = 0;
-      avgPressure = PRESSURE_SENSOR_INVALID;
       maxPressure = PRESSURE_SENSOR_INVALID;
       minPressure = PRESSURE_SENSOR_INVALID;
-      runningTotPressure = 0;
-      if (currentPressure != PRESSURE_SENSOR_INVALID)
-      {
-        avgPressure = currentPressure;
-        maxPressure = currentPressure;
-        minPressure = currentPressure;
-        runningTotPressure = currentPressure;
-        validPressureReadCount = 1;
-      }
+      zoneMedianPSI = PRESSURE_SENSOR_INVALID;
       instantGPM = 0;
       maxGPM = 0;
       zoneMedianGPM = 0;
     }
-    else if (currentPressure != PRESSURE_SENSOR_INVALID)
+
+    // Pressure is accumulated AFTER the zone-change reset so this pulse's reading seeds the
+    // zone it belongs to rather than being wiped by it. Unlike GPM there is no first-pulse
+    // exclusion: a pressure reading is complete on its own and needs no preceding interval.
+    if (currentPressure != PRESSURE_SENSOR_INVALID)
     {
-      runningTotPressure += currentPressure;
-      validPressureReadCount++;
-      avgPressure = runningTotPressure / validPressureReadCount;
+      if (maxPressure == PRESSURE_SENSOR_INVALID || maxPressure < currentPressure)
+        maxPressure = currentPressure;
+      if (minPressure == PRESSURE_SENSOR_INVALID || minPressure > currentPressure)
+        minPressure = currentPressure;
+      addPSISample(currentPressure);
+      zoneMedianPSI = medianPSI();               // steps over the pipe-fill dip, no settle window
     }
 
     millisStart = millis();
@@ -446,7 +456,7 @@ void loop()
     // Accumulate rather than assign a per-visit counter: if a zone is revisited within a
     // session, assigning would reset its total back to 1 and lose everything before it.
     zoneData[valveThisFlowPulse].measuredZoneGallons += FLOW_GALS_PER_PULSE;
-    zoneData[valveThisFlowPulse].averagePSI = avgPressure;
+    zoneData[valveThisFlowPulse].medianPSI = zoneMedianPSI;
     zoneData[valveThisFlowPulse].maxPSI = maxPressure;
     zoneData[valveThisFlowPulse].minPSI = minPressure;
     zoneData[valveThisFlowPulse].waterTemperature = readPressureSensor(READ_TEMPERATURE);
@@ -465,16 +475,14 @@ void loop()
     }
 
     // Flow and pressure are unrelated measurements - the reed switch counts gallons, the
-    // M3200 reads PSI - so they get a line each. runningTotPressure is deliberately not
-    // logged: it is only the numerator of avgPressure, and a SUM of pressures is not a
-    // physical quantity (unlike gallons, PSI is intensive - averageable, not addable).
+    // M3200 reads PSI - so they get a line each.
     // Gallons come from the zone accumulator, not a per-visit pulse count: the old counter
     // restarted at 1 on every zone change, so a revisited zone under-reported in the log.
     LOG("flow:  zone = %d  gallons = %d  millisElapsed = %lu  instantGPM = %.2f  medianGPM = %.2f  maxGPM = %.2f\n",
                  valveThisFlowPulse, zoneData[valveThisFlowPulse].measuredZoneGallons,
                  millisElapsed, instantGPM, zoneMedianGPM, maxGPM);
-    LOG("press: currentPressure = %.2f  avgPressure = %.2f  maxPressure = %.2f  minPressure = %.2f  temperature = %.2f%c\n",
-                 currentPressure, avgPressure, maxPressure, minPressure,
+    LOG("press: currentPressure = %.2f  medianPSI = %.2f  maxPressure = %.2f  minPressure = %.2f  temperature = %.2f%c\n",
+                 currentPressure, zoneMedianPSI, maxPressure, minPressure,
                  zoneData[valveThisFlowPulse].waterTemperature, PREFER_FAHRENHEIT ? 'F' : 'C');
 
     // A stuck-open valve passes full zone flow continuously, so the session never times out
@@ -555,16 +563,15 @@ void resetSessionData()
 {
   memset(zoneData, 0, sizeof(zoneData));
   millisPrev = 0;
-  avgPressure = PRESSURE_SENSOR_INVALID;
+  zoneMedianPSI = PRESSURE_SENSOR_INVALID;
   maxPressure = PRESSURE_SENSOR_INVALID;
   minPressure = PRESSURE_SENSOR_INVALID;
-  runningTotPressure = 0;
-  validPressureReadCount = 0;
   zoneMedianGPM = 0;
   instantGPM = 0;
   maxGPM = 0;
   valveLastFlowPulse = -1;
   resetGPMHistogram();
+  resetPSIHistogram();
   leakAlertSent = false;
 }
 
@@ -637,14 +644,29 @@ void updateLEDs()
 
 /*
  * resetGPMHistogram / addGPMSample / medianGPM
+ * resetPSIHistogram / addPSISample / medianPSI
  *
- * The zone average is a median rather than a mean so the pipe-fill spike at the start of a
- * run is stepped over as a handful of outliers, with no settle window to tune and no
- * sensitivity to flow rate. It also shrugs off a dropped reed pulse, which doubles an
- * interval and halves that one sample - a mean would absorb that error.
+ * Both zone figures are medians rather than means so the pipe-fill transient at the start of
+ * a run is stepped over as a handful of outliers, with no settle window to tune and no
+ * sensitivity to flow rate. GPM sees the fill as a SPIKE (the empty lateral swallows water
+ * fast - zone 4 filled at ~21 GPM before settling to 11.6); PSI sees the same event as a DIP
+ * (down to 12-19 PSI against a ~61 PSI idle line). Opposite signs, one mechanism, one fix.
+ *
+ * A mean cannot do this job. Its error scales with how few samples the zone produced, so it
+ * is worst exactly where the zone runs slowest: measured 2026-08-13, the mean understated
+ * operating pressure by 13.5 PSI on the 9-sample drip zone and by only 1.3 PSI on a 30-sample
+ * lawn zone. A gate would need a per-zone constant the firmware does not have - fill took
+ * 4.4s in one zone and 21.5s in another - so the statistic is changed instead of filtered.
+ * The median needs no constant and only assumes the fill is a minority of samples, which it
+ * is in every zone once a run is longer than the few minutes of a manual test.
  *
  * Binning instead of storing samples keeps the median over the WHOLE run at fixed cost; a
- * ring buffer of recent pulses would quietly turn "average GPM" into "recent GPM".
+ * ring buffer of recent pulses would quietly turn "zone average" into "recent average".
+ *
+ * Both samplers clamp out-of-range values into the end bins. For PSI that means a faulty
+ * negative reading lands in bin 0 and reports as a fraction of a PSI rather than as itself -
+ * the raw value still reaches Home Assistant through the minPSI attribute, and a sensor that
+ * is properly unavailable takes the PRESSURE_SENSOR_INVALID path instead of this one.
  */
 void resetGPMHistogram()
 {
@@ -683,6 +705,46 @@ float medianGPM()
 }
 
 
+void resetPSIHistogram()
+{
+  memset(psiHistogram, 0, sizeof(psiHistogram));
+  psiSampleCount = 0;
+}
+
+
+void addPSISample(float psi)
+{
+  int bin = (int)(psi / PSI_HIST_BIN_WIDTH);
+  if (bin < 0)
+    bin = 0;
+  if (bin >= PSI_HIST_BINS)
+    bin = PSI_HIST_BINS - 1;          // clamp: anything above range lands in the top bin
+  if (psiHistogram[bin] < 0xFFFF)
+    psiHistogram[bin]++;
+  psiSampleCount++;
+}
+
+
+// Returns the sentinel rather than 0 when the zone produced no valid reading: 0.00 PSI is a
+// plausible-looking pressure, and the publish path keys on the sentinel to skip the topic
+// entirely rather than write a fake number into Home Assistant's history.
+float medianPSI()
+{
+  if (psiSampleCount == 0)
+    return(PRESSURE_SENSOR_INVALID);
+
+  unsigned int half = psiSampleCount / 2;
+  unsigned int running = 0;
+  for (int bin = 0; bin < PSI_HIST_BINS; bin++)
+  {
+    running += psiHistogram[bin];
+    if (running > half)
+      return((bin + 0.5f) * PSI_HIST_BIN_WIDTH);   // bin centre
+  }
+  return(PRESSURE_SENSOR_INVALID);
+}
+
+
 /*
  * publishLeakTopic - the single source of truth for valves-off flow.
  *
@@ -716,24 +778,62 @@ void publishLeakTopic(bool isLeak, const char* context)
 
 /*
  * publishSessionReport - send end-of-session data to MQTT broker
+ *
+ * A session that measured nothing does NOT get a per-zone report. Every report topic is
+ * retained, so an all-zero report is not merely noise - it overwrites the last real irrigation
+ * run in Home Assistant with zeros. One stray pulse is enough to trigger that: it opens a
+ * session, nothing follows, and 90s later the timeout fires a full report.
+ *
+ * What is suppressed is only the per-zone series and the session totals. The valves-off topic
+ * is ALWAYS published, because that is the one channel where a single unexplained gallon is
+ * real information rather than noise. Suppressing it would turn a spam problem into a blind
+ * spot, and the blind spot is not hypothetical:
+ *
+ *   INACTIVITY_TIMEOUT_SECS is 90s and one pulse is one gallon, so any seep slower than
+ *   1 gal / 90s (~0.67 GPM) can never accumulate inside a single session. Each gallon opens
+ *   its own session, times out alone, and reports 1 gallon - permanently short of
+ *   MIN_LEAK_GALS. A slow leak therefore looks exactly like a stray pulse from here, and the
+ *   only thing that distinguishes them is that the leak keeps coming back.
+ *
+ * Leaving valve_leak published every time means that repetition stays visible in the ungated
+ * gallons attribute. The gated state stays 0, so no Home Assistant automation fires on it.
  */
 void publishSessionReport()
 {
-  // Announce the report on the blue LED. The publishes below are synchronous and finish in
-  // milliseconds, and updateLEDs() does not run during them, so this is a fixed-duration
-  // burst that plays out in loop() afterward - not a progress indicator.
-  reportBlinkUntilMs = millis() + REPORT_BLINK_MS;
-  lastBlueToggleMs = 0;                     // start the burst on a clean edge
-  blueLit = false;
-
   if (valveLastFlowPulse >= 0)
   {
     zoneData[valveLastFlowPulse].runDurationMs += millis() - zoneStartMs;
     zoneData[valveLastFlowPulse].medianGPM = medianGPM();   // flush the final zone's rate
   }
-  mqttClient.publish(IRRIG_REPORT_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str(), true);
-  LOG("%s MQTT SENT: %s/%s\n", myTZ.dateTime("[H:i:s.v]").c_str(), IRRIG_REPORT_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str());
-  sendTotalsReport();
+
+  unsigned int zonedGallons = 0;
+  for (int i = 1; i <= TOT_NUM_VALVES; i++)
+    zonedGallons += zoneData[i].measuredZoneGallons;
+
+  if (zonedGallons == 0 && zoneData[0].measuredZoneGallons <= MIN_LEAK_GALS)
+  {
+    // Provably not a leak by the same test sendTotalsReport() uses, so pass false rather than
+    // re-deriving it: zone-0 volume is at or below MIN_LEAK_GALS in this branch by definition.
+    LOG("\nSession measured %u gal with all valves off and none in zones 1-%d - per-zone report "
+        "suppressed, retained data left intact\n",
+        zoneData[0].measuredZoneGallons, TOT_NUM_VALVES);
+    publishLeakTopic(false, "");
+  }
+  else
+  {
+    // Announce the report on the blue LED. The publishes below are synchronous and finish in
+    // milliseconds, and updateLEDs() does not run during them, so this is a fixed-duration
+    // burst that plays out in loop() afterward - not a progress indicator. A suppressed
+    // session deliberately does not blink, so the LED means "data was published".
+    reportBlinkUntilMs = millis() + REPORT_BLINK_MS;
+    lastBlueToggleMs = 0;                     // start the burst on a clean edge
+    blueLit = false;
+
+    mqttClient.publish(IRRIG_REPORT_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str(), true);
+    LOG("%s MQTT SENT: %s/%s\n", myTZ.dateTime("[H:i:s.v]").c_str(), IRRIG_REPORT_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str());
+    sendTotalsReport();
+  }
+
   resetSessionData();
   millisStart = millis();  // reset so inactivity timeout doesn't re-fire immediately
 }
@@ -1030,7 +1130,7 @@ void sendTotalsReport()
   for (int i = 1; i <= TOT_NUM_VALVES; i++)
   {
     bool zoneRan = (zoneData[i].measuredZoneGallons > 0);
-    float reportPSI  = zoneRan ? zoneData[i].averagePSI : idlePSI;
+    float reportPSI  = zoneRan ? zoneData[i].medianPSI : idlePSI;
     float reportMaxPSI = zoneRan ? zoneData[i].maxPSI : idlePSI;
     float reportMinPSI = zoneRan ? zoneData[i].minPSI : idlePSI;
     float reportTemperature = zoneRan ? zoneData[i].waterTemperature : idleTemperature;

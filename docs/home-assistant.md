@@ -72,7 +72,7 @@ Notification targets below are placeholders — substitute your own.
 
   # Valves-off flow. State is GALLONS; the rate lives in the attributes. Zone 0 is a fault
   # condition, not a zone, so it is reported only here - there is deliberately no
-  # median_gpm_zone_0 or avg_psi_zone_0 sensor.
+  # median_gpm_zone_0 or median_psi_zone_0 sensor.
   - unique_id: irrig_report_valve_leak_gallons
     name: "Irrig Report Valve Leak Gallons"
     state_topic: "irrig_leak/report/valve_leak"
@@ -90,14 +90,14 @@ Notification targets below are placeholders — substitute your own.
     qos: 0
     json_attributes_topic: "irrig_leak/report/median_gpm_zone_1/attributes"
 
-  - unique_id: irrig_report_avg_psi_zone_1
-    name: "Irrig Report Avg PSI Zone 1"
-    state_topic: "irrig_leak/report/avg_psi_zone_1"
+  - unique_id: irrig_report_median_psi_zone_1
+    name: "Irrig Report Median PSI Zone 1"
+    state_topic: "irrig_leak/report/median_psi_zone_1"
     state_class: measurement
     device_class: pressure
     unit_of_measurement: "psi"
     qos: 0
-    json_attributes_topic: "irrig_leak/report/avg_psi_zone_1/attributes"
+    json_attributes_topic: "irrig_leak/report/median_psi_zone_1/attributes"
 
   - unique_id: irrig_leak_report_run_dur_zone_1
     name: "Irrig Report Run Dur Zone 1"
