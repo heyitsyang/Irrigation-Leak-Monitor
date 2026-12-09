@@ -799,21 +799,6 @@ float medianPSI()
 
 
 /*
- * publishLeakTopic - the single source of truth for valves-off flow.
- *
- * Zone 0 is not a zone, it is a fault condition, so it is reported here rather than as a
- * fifth member of the per-zone series. State carries GALLONS: volume is monotonic within a
- * session, is what the loss actually costs, and unlike a rate it cannot read zero while
- * water is still moving (a rate needs two pulses in the same zone visit to exist at all).
- * Rate goes in the attributes, where it still conveys urgency - 40 GPM is a burst, 2 GPM a
- * seep.
- *
- * Called mid-session the moment the volume crosses the threshold, because a stuck-open
- * valve flows continuously and the inactivity timeout that ends a session never fires.
- * The attribute gallons figure is ungated so sub-threshold transition noise stays visible
- * for tuning even while the state reads 0.
- */
-/*
  * publishZone0Total - the valves-off odometer.
  *
  * Published from three places, because the value changing is not the only thing worth saying:
@@ -836,6 +821,21 @@ void publishZone0Total()
 }
 
 
+/*
+ * publishLeakTopic - the single source of truth for valves-off flow.
+ *
+ * Zone 0 is not a zone, it is a fault condition, so it is reported here rather than as a
+ * fifth member of the per-zone series. State carries GALLONS: volume is monotonic within a
+ * session, is what the loss actually costs, and unlike a rate it cannot read zero while
+ * water is still moving (a rate needs two pulses in the same zone visit to exist at all).
+ * Rate goes in the attributes, where it still conveys urgency - 40 GPM is a burst, 2 GPM a
+ * seep.
+ *
+ * Called mid-session the moment the volume crosses the threshold, because a stuck-open
+ * valve flows continuously and the inactivity timeout that ends a session never fires.
+ * The attribute gallons figure is ungated so sub-threshold transition noise stays visible
+ * for tuning even while the state reads 0.
+ */
 void publishLeakTopic(bool isLeak, const char* context)
 {
   sprintf(mqttMsg, "%d", isLeak ? zoneData[0].measuredZoneGallons : 0);
