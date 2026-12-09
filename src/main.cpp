@@ -214,7 +214,7 @@ void setup()
   server.begin();
   setup_OTA();
   LOG("\n\n\nIrrigation Leak Detector %s\n", VERSION);
-  waitForSync();  // sync the time; ezTime will re-sync periodically on its own schedule
+  waitForSync();  // initial sync; events() in loop() runs the periodic re-sync
   myTZ.setLocation(F(MY_TIMEZONE));
   LOG("Got local time: %s\n", myTZ.dateTime("[H:i:s.v]").c_str());
   connectMQTT();
@@ -276,6 +276,14 @@ void loop()
 {
   WebSerial.loop();
   updateLEDs();
+
+  // ezTime only re-syncs NTP from inside events(). Without this call the clock is set once at
+  // boot and then runs on millis() alone, and when millis() wraps after 49.7 days of uptime every
+  // timestamp jumps back by 2^32 ms (~49d17h) - seen 2026-11 as reports stamped in September.
+  // An NTP query can block up to NTP_TIMEOUT (1500ms) and flow pulses are polled, not
+  // interrupt-driven, so only resync between sessions; the drift over one session is nil.
+  if (!sessionActive)
+    events();
 
   // Backstop for a client attaching while the device is quiet: with no LOG() traffic there is
   // nothing to trigger the flush from inside LOG(), so catch the connect edge here. If LOG()
