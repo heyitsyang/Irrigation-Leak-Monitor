@@ -25,7 +25,7 @@
 // TIME SETTINGS
 #define MY_TIMEZONE "America/New_York"               // <<<<<<< use Olson format: https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
 
-#define VERSION "Ver 0.5 build 2026.08.2"
+#define VERSION "Ver 0.5 build 2026.12.09"
 
 // GPIO PIN DEFINITIONS
 #define BUILT_IN_LED_PIN 21                         // yellow - link status, ACTIVE LOW
