@@ -216,17 +216,27 @@ session and reports alone, permanently short of `MIN_LEAK_GALS`.
 
 Do not raise `MIN_LEAK_GALS` or lower it to 0 to chase this — the first hides real leaks and the
 second turns valve-changeover noise into alerts. The quantity that actually separates a seep from
-a stray pulse is **repetition**, which the firmware does not track across sessions.
+a stray pulse is **repetition**, which no single session can express.
 
-**To confirm a seep:** watch the `gallons` attribute over a few hours with the controller idle.
-A stray pulse happens once. A seep produces a fresh gallon on a roughly regular cadence — and the
-interval between them gives you the rate directly (1 gallon per 20 min ≈ 0.05 GPM, about 72
-gallons a day).
+**This is now detected automatically.** The device publishes an odometer of valves-off gallons
+(`irrig_leak/report/valve_leak_total`) that survives session resets, and Home Assistant's
+`utility_meter` turns it into `sensor.irrig_valve_leak_daily` — gallons of valves-off flow today.
+`aut_irrig_seep_notify` alerts when that crosses `input_number.irrig_seep_gals_per_day_limit`,
+default 5 gallons. Cross-session state lives in Home Assistant, where the history already is; the
+device stays stateless between sessions by design.
 
-**To catch it automatically**, count in Home Assistant rather than in firmware: a
-`utility_meter` or a template sensor summing the attribute across a rolling window turns the
-repetition into a number an automation can threshold. That is where cross-session state belongs —
-the device deliberately keeps no history across sessions.
+**To read the rate from the daily figure:** gallons ÷ 1440 gives GPM. 5 gal/day is 0.0035 GPM;
+72 gal/day is 0.05 GPM. The threshold sits well clear of the ~1 gallon per session that real
+valve-changeover noise contributes.
+
+**To confirm a seep by hand:** watch the `gallons` attribute over a few hours with the controller
+idle. A stray pulse happens once. A seep produces a fresh gallon on a roughly regular cadence, and
+the interval between them gives the rate directly.
+
+**If the daily figure looks stuck**, check that `valve_leak_total` is still updating — it
+republishes on every heartbeat precisely so a silent device is distinguishable from a system with
+no leak. A `last_updated` older than `HEARTBEAT_SECS` means the device is not reporting, not that
+there is nothing to report.
 
 ## Sessions are fine but reports never arrive
 

@@ -94,6 +94,7 @@
 #define IRRIG_REPORT_TIME_STAMP_TOPIC "irrig_leak/report/time_stamp"
 #define IRRIG_TOTAL_GALS_ALL_ZONES_TOPIC "irrig_leak/report/tot_gals_all_zones"
 #define IRRIG_VALVES_OFF_LEAK_TOPIC "irrig_leak/report/valve_leak"  // flow sensed when all valves are off & there should be none
+#define IRRIG_VALVES_OFF_TOTAL_TOPIC "irrig_leak/report/valve_leak_total"  // odometer: valves-off gallons since boot, only ever climbs
 #define IRRIG_GPM_TOPIC_PREFIX "irrig_leak/report/median_gpm_zone"  // valve/zone number is appended to the end to create the complete topic
 #define IRRIG_PSI_TOPIC_PREFIX "irrig_leak/report/median_psi_zone"  // valve/zone number is appended to the end to create the complete topic
 #define IRRIG_RUN_DURATION_TOPIC_PREFIX "irrig_leak/report/run_dur_zone"  // valve/zone number is appended to the end to create the complete topic
@@ -149,6 +150,18 @@ uint16_t gpmHistogram[GPM_HIST_BINS];
 unsigned int gpmSampleCount = 0;
 uint16_t psiHistogram[PSI_HIST_BINS];
 unsigned int psiSampleCount = 0;
+
+// Odometer of valves-off gallons, deliberately OUTLIVING sessions - see resetSessionData().
+// The device cannot recognise a slow seep on its own: one pulse is one gallon and a session ends
+// after INACTIVITY_TIMEOUT_SECS, so anything slower than 1 gal / 90s never accumulates two
+// gallons inside one session and never reaches MIN_LEAK_GALS. What separates a seep from a stray
+// pulse is repetition across sessions, which is exactly what this counts. Home Assistant turns it
+// into gallons-per-day; nothing here interprets it.
+//
+// Resets to 0 on reboot, which is intended: the consumer declares it total_increasing and reads a
+// drop as a meter reset. Storing it in flash to survive a reboot would spend NVS write endurance
+// on every gallon to solve a problem the consumer already handles for free.
+unsigned long lifetimeZone0Gals = 0;
 
 bool leakAlertSent = false;           // interim alert fires once per session
 
@@ -226,6 +239,10 @@ void setup()
     LOG("%s MQTT SENT: %s/0\n", myTZ.dateTime("[H:i:s.v]").c_str(), mqttTopic);
   }
 
+  // The odometer restarts at 0 here, so say so immediately rather than leaving the consumer's
+  // retained value showing the pre-reboot count until the next zone-0 gallon arrives.
+  publishZone0Total();
+
   // Publish idle state immediately on boot so HA has current data without waiting for the first heartbeat
   mqttClient.publish(IRRIG_IDLE_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str(), true);
   LOG("%s MQTT SENT: %s/%s\n", myTZ.dateTime("[H:i:s.v]").c_str(), IRRIG_IDLE_TIME_STAMP_TOPIC, myTZ.dateTime(RFC3339).c_str());
@@ -260,20 +277,14 @@ void loop()
   WebSerial.loop();
   updateLEDs();
 
+  // Backstop for a client attaching while the device is quiet: with no LOG() traffic there is
+  // nothing to trigger the flush from inside LOG(), so catch the connect edge here. If LOG()
+  // already flushed during setup this is a no-op.
   {
     static bool wsWasConnected = false;
     bool wsNowConnected = WebSerial.getConnectionCount();
-    if (!wsWasConnected && wsNowConnected && preConnectLogLen > 0) {
-      const size_t chunkSize = 512;
-      size_t offset = 0;
-      while (offset < preConnectLogLen) {
-        size_t chunk = (preConnectLogLen - offset < chunkSize) ? (preConnectLogLen - offset) : chunkSize;
-        WebSerial.write((const uint8_t*)(preConnectLog + offset), chunk);
-        offset += chunk;
-      }
-      preConnectLogLen = 0;
-      preConnectLogReplayed = true;
-    }
+    if (!wsWasConnected && wsNowConnected)
+      flushPreConnectLog();
     wsWasConnected = wsNowConnected;
   }
 
@@ -359,6 +370,10 @@ void loop()
 
     mqttClient.publish(IRRIG_WIFI_SSID_TOPIC, WiFi.SSID().c_str(), true);
     LOG("%s MQTT SENT: %s/%s\n", myTZ.dateTime("[H:i:s.v]").c_str(), IRRIG_WIFI_SSID_TOPIC, WiFi.SSID().c_str());
+
+    // Republish the odometer even though it cannot have changed while idle. It makes the topic's
+    // last-updated time meaningful, which is what separates "no seep" from "device offline".
+    publishZone0Total();
 
     sendPressureSensorStatus();
   }
@@ -456,6 +471,8 @@ void loop()
     // Accumulate rather than assign a per-visit counter: if a zone is revisited within a
     // session, assigning would reset its total back to 1 and lose everything before it.
     zoneData[valveThisFlowPulse].measuredZoneGallons += FLOW_GALS_PER_PULSE;
+    if (valveThisFlowPulse == 0)
+      lifetimeZone0Gals += FLOW_GALS_PER_PULSE;      // odometer - survives the session reset
     zoneData[valveThisFlowPulse].medianPSI = zoneMedianPSI;
     zoneData[valveThisFlowPulse].maxPSI = maxPressure;
     zoneData[valveThisFlowPulse].minPSI = minPressure;
@@ -532,6 +549,30 @@ void loop()
  *********************************/
 
 /*
+ * flushPreConnectLog - replay everything logged before a WebSerial client attached, then stop
+ *                      capturing. Idempotent, so both callers can fire without coordinating.
+ *
+ * Written in chunks because a single large WebSerial.write() can overrun the async TCP window.
+ */
+void flushPreConnectLog()
+{
+  if (preConnectLogReplayed)
+    return;
+
+  const size_t chunkSize = 512;
+  size_t offset = 0;
+  while (offset < preConnectLogLen)
+  {
+    size_t chunk = (preConnectLogLen - offset < chunkSize) ? (preConnectLogLen - offset) : chunkSize;
+    WebSerial.write((const uint8_t*)(preConnectLog + offset), chunk);
+    offset += chunk;
+  }
+  preConnectLogLen = 0;
+  preConnectLogReplayed = true;   // set even when the buffer was empty - a client is attached now
+}
+
+
+/*
  * LOG - printf-style logging mirrored to Serial and WebSerial; also captures output
  *       into preConnectLog until a WebSerial client attaches and it gets replayed
  */
@@ -543,6 +584,15 @@ void LOG(const char* fmt, ...)
   vsnprintf(buf, sizeof(buf), fmt, args);
   va_end(args);
   Serial.print(buf);
+
+  // Flush the moment a client is genuinely attached, rather than waiting for the first loop()
+  // pass. The replay used to be driven only from loop(), which does not run until setup() ends -
+  // so if the browser reconnected mid-setup (routine now that WiFi associates quickly), every
+  // remaining setup line went out live AND was still being captured, and the whole boot appeared
+  // twice. Flushing here also keeps the ordering right: the backlog lands before this line does.
+  if (!preConnectLogReplayed && WebSerial.getConnectionCount())
+    flushPreConnectLog();
+
   WebSerial.print(buf);
   if (!preConnectLogReplayed) {
     size_t len = strnlen(buf, sizeof(buf));
@@ -573,6 +623,9 @@ void resetSessionData()
   resetGPMHistogram();
   resetPSIHistogram();
   leakAlertSent = false;
+  // lifetimeZone0Gals is deliberately NOT cleared here. Every other accumulator in this function
+  // is per-session; that one is an odometer, and its surviving this reset is the whole mechanism
+  // by which a repeating seep becomes visible. Do not "tidy" it into the list above.
 }
 
 
@@ -760,6 +813,29 @@ float medianPSI()
  * The attribute gallons figure is ungated so sub-threshold transition noise stays visible
  * for tuning even while the state reads 0.
  */
+/*
+ * publishZone0Total - the valves-off odometer.
+ *
+ * Published from three places, because the value changing is not the only thing worth saying:
+ *   - publishLeakTopic()  the only call BOTH report paths make, so it tracks suppressed and
+ *                         normal sessions alike. This is the one that carries new data.
+ *   - setup()             the count returns to 0 on reboot, and without this nothing says so
+ *                         until the next zone-0 gallon - possibly days. The consumer's retained
+ *                         value would read the pre-reboot number that whole time.
+ *   - the idle heartbeat  without a periodic publish, "no seep" and "device offline" are the
+ *                         same observation: a topic that never updates.
+ *
+ * Re-publishing an unchanged value is free on the consumer side - Home Assistant drops identical
+ * writes, so no state-change event and no history rows.
+ */
+void publishZone0Total()
+{
+  sprintf(mqttMsg, "%lu", lifetimeZone0Gals);
+  mqttClient.publish(IRRIG_VALVES_OFF_TOTAL_TOPIC, mqttMsg, true);
+  LOG("%s MQTT SENT: %s/%s\n", myTZ.dateTime("[H:i:s.v]").c_str(), IRRIG_VALVES_OFF_TOTAL_TOPIC, mqttMsg);
+}
+
+
 void publishLeakTopic(bool isLeak, const char* context)
 {
   sprintf(mqttMsg, "%d", isLeak ? zoneData[0].measuredZoneGallons : 0);
@@ -773,6 +849,8 @@ void publishLeakTopic(bool isLeak, const char* context)
   sprintf(mqttTopic, "%s%s", IRRIG_VALVES_OFF_LEAK_TOPIC, "/attributes");
   mqttClient.publish(mqttTopic, mqttMsg, true);
   LOG("%s %sMQTT SENT: %s/%s\n", myTZ.dateTime("[H:i:s.v]").c_str(), context, mqttTopic, mqttMsg);
+
+  publishZone0Total();
 }
 
 

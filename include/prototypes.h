@@ -2,6 +2,7 @@
  *  prototypes.h
  */
 void LOG(const char* fmt, ...);
+void flushPreConnectLog();
 
 void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info);
 const char* wifiStatusName(int status);
@@ -24,6 +25,7 @@ float medianGPM();
 void resetPSIHistogram();
 void addPSISample(float psi);
 float medianPSI();
+void publishZone0Total();
 void publishLeakTopic(bool isLeak, const char* context);
 void sendTotalsReport();
 void sendPressureSensorStatus();

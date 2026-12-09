@@ -54,6 +54,7 @@ actually measured something** — see the suppression rule below.
 | `irrig_leak/report/run_dur_zone_{1..4}` | Minutes, 1 dp | |
 | `irrig_leak/report/valve_leak` | Integer gallons | Valves-off flow — **always published**, see below |
 | `irrig_leak/report/valve_leak/attributes` | JSON | Always published |
+| `irrig_leak/report/valve_leak_total` | Integer gallons | Odometer — **always published**, see below |
 
 Zones that did not run still publish, reporting 0 gallons and the pressure at report time. A
 report is a synchronized snapshot of one session, never a mix of runs.
@@ -82,6 +83,37 @@ Because the state stays gated at 0 while the `gallons` attribute does not, that 
 remains visible in Home Assistant without any automation firing on it. **A `valve_leak` attribute
 that reads 1 gallon over and over, with no per-zone report between, is the signature of a slow
 seep** — see [troubleshooting](troubleshooting.md).
+
+## The odometer
+
+`irrig_leak/report/valve_leak_total` carries a count of valves-off gallons that **only ever
+climbs**. It is not a session figure: it survives session resets, which is the point.
+
+The per-session payload cannot be counted by a consumer, because it is byte-identical every time
+a seep produces a lone gallon (`gallons: "1"`, session after session). Home Assistant's state
+machine discards identical writes, so no template ever re-evaluates. An ever-increasing number
+sidesteps that entirely — the consumer reads a value instead of counting events, which is also
+immune to duplicate delivery and to retained-message replay on reconnect.
+
+Published from three places:
+
+| When | Why |
+|---|---|
+| Every session end, with `valve_leak` | Carries the new data |
+| Boot | The count restarts at 0; without this the consumer's retained value shows the pre-reboot number until the next zone-0 gallon, possibly days later |
+| Every heartbeat while idle | Makes the topic's last-updated time meaningful, so "no seep" and "device offline" are distinguishable |
+
+**It resets to 0 on reboot** — it lives in RAM, not flash. Consumers must declare it
+`total_increasing` (or equivalent) so a drop reads as a meter reset rather than a negative
+reading. Writing it to flash to survive reboots would spend NVS write endurance on every gallon
+to solve a problem the consumer handles for free.
+
+Re-publishing an unchanged value costs nothing downstream: Home Assistant drops identical writes,
+so an idle heartbeat produces no state-change event and no history rows.
+
+Turning this into a rate is the consumer's job. In Home Assistant a `utility_meter` with
+`cycle: daily` yields gallons-per-day, which is the number a slow seep actually shows up in —
+see [home assistant](home-assistant.md).
 
 ### Attribute payloads
 
