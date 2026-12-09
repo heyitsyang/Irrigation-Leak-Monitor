@@ -15,6 +15,8 @@ Notification targets below are placeholders — substitute your own.
 |---|---|---|
 | `mqtt.yaml` | Sensor definitions | `mqtt: !include mqtt.yaml` |
 | `templates.yaml` | Per-zone gallon sensors | `template: !include templates.yaml` |
+| `utility_meters.yaml` | Daily valves-off total | `utility_meter: !include utility_meters.yaml` |
+| `input_numbers.yaml` | Alert threshold helpers | `input_number: !include input_numbers.yaml` |
 | `hand_coded_automations/automations.yaml` | Alert automations | `automation non-gui: !include_dir_merge_list hand_coded_automations` |
 
 > Entity definitions load at **startup**. Adding a `json_attributes_topic` requires a full
@@ -72,7 +74,7 @@ Notification targets below are placeholders — substitute your own.
 
   # Valves-off flow. State is GALLONS; the rate lives in the attributes. Zone 0 is a fault
   # condition, not a zone, so it is reported only here - there is deliberately no
-  # median_gpm_zone_0 or avg_psi_zone_0 sensor.
+  # median_gpm_zone_0 or median_psi_zone_0 sensor.
   - unique_id: irrig_report_valve_leak_gallons
     name: "Irrig Report Valve Leak Gallons"
     state_topic: "irrig_leak/report/valve_leak"
@@ -82,6 +84,17 @@ Notification targets below are placeholders — substitute your own.
     qos: 0
     json_attributes_topic: "irrig_leak/report/valve_leak/attributes"
 
+  # Odometer of valves-off gallons - only ever climbs, and resets to 0 when the device reboots.
+  # total_increasing is REQUIRED: it reads that reset as a meter reset rather than a negative
+  # delta. This is the source for the daily seep total in utility_meters.yaml.
+  - unique_id: irrig_report_valve_leak_total
+    name: "Irrig Report Valve Leak Total"
+    state_topic: "irrig_leak/report/valve_leak_total"
+    state_class: total_increasing
+    device_class: water
+    unit_of_measurement: "gal"
+    qos: 0
+
   # ---- per zone: repeat each block for zones 1-4, changing only the number ----
   - unique_id: irrig_report_median_gpm_zone_1
     name: "Irrig Report Median GPM Zone 1"
@@ -90,14 +103,14 @@ Notification targets below are placeholders — substitute your own.
     qos: 0
     json_attributes_topic: "irrig_leak/report/median_gpm_zone_1/attributes"
 
-  - unique_id: irrig_report_avg_psi_zone_1
-    name: "Irrig Report Avg PSI Zone 1"
-    state_topic: "irrig_leak/report/avg_psi_zone_1"
+  - unique_id: irrig_report_median_psi_zone_1
+    name: "Irrig Report Median PSI Zone 1"
+    state_topic: "irrig_leak/report/median_psi_zone_1"
     state_class: measurement
     device_class: pressure
     unit_of_measurement: "psi"
     qos: 0
-    json_attributes_topic: "irrig_leak/report/avg_psi_zone_1/attributes"
+    json_attributes_topic: "irrig_leak/report/median_psi_zone_1/attributes"
 
   - unique_id: irrig_leak_report_run_dur_zone_1
     name: "Irrig Report Run Dur Zone 1"
@@ -147,9 +160,30 @@ Two things worth copying exactly:
 - **`| int(0)` with an explicit default.** A bare `| int` errors when the attribute is briefly
   absent — which happens on every restart before the first report arrives.
 
+## `utility_meters.yaml` — the daily seep total
+
+```yaml
+irrig_valve_leak_daily:
+  source: sensor.irrig_report_valve_leak_total
+  cycle: daily
+```
+
+This is what catches the failure the per-session leak threshold structurally cannot: a seep slower
+than about **0.67 GPM** never accumulates two gallons inside one 90-second-timeout session, so it
+never reaches `MIN_LEAK_GALS` no matter how long it runs. At 0.05 GPM that is 72 gallons a day,
+indefinitely, invisible to every per-session check.
+
+`utility_meter` reads the device's ever-climbing odometer and reports how much it rose since
+midnight, producing `sensor.irrig_valve_leak_daily`. It keeps its accumulator on disk, so an HA
+restart does not lose the day.
+
+**The source must be `state_class: total_increasing`.** The odometer lives in the device's RAM and
+returns to 0 on reboot; `total_increasing` reads that drop as a meter reset instead of a negative
+delta. Without it a device reboot corrupts the day's figure.
+
 ## Automations
 
-Five: one valve-leak notifier and four per-zone rate alerts.
+Six: one valve-leak notifier, four per-zone rate alerts, and the daily seep alert.
 
 ### Valves-off leak
 
@@ -217,6 +251,44 @@ One per zone, comparing the reported median against a user-adjustable limit.
 The threshold lives in an `input_number` helper so it can be adjusted from a dashboard without
 editing YAML. Create one per zone (`input_number.irrig_z1..z4_*_gpm_limit`) and set each a
 little above that zone's observed normal median.
+
+### Daily seep alert
+
+Catches the slow leak no per-session test can reach.
+
+```yaml
+- id: aut_irrig_seep_notify
+  alias: "aut irrig seep notify"
+  initial_state: true
+  mode: single
+  max_exceeded: silent
+  trigger:
+    - platform: numeric_state
+      entity_id: sensor.irrig_valve_leak_daily
+      above: input_number.irrig_seep_gals_per_day_limit
+  condition: # this prevents immediate triggering after home assistant startup
+    - condition: template
+      value_template: >-
+        {{ ( ( as_timestamp(now(), '') - (as_timestamp(states('sensor.uptime'), '')
+            | float(default=0)) ) | int(default=0) ) > 10 }}
+  actions:
+    - action: notify.YOUR_MOBILE_APP
+      data:
+        title: "Irrigation seep: {{ states('sensor.irrig_valve_leak_daily') }} gal today with valves off"
+        message: |
+          {{ states('sensor.irrig_valve_leak_daily') }} gallons have flowed today with
+          every valve off - about {{ (states('sensor.irrig_valve_leak_daily')
+          | float(default=0) / 1440) | round(4) }} GPM sustained.
+```
+
+`numeric_state` fires only on *crossing* the threshold, so this alerts at most once a day even
+though the source updates all day. `mode: single` with `max_exceeded: silent` keeps a burst of
+updates from queueing repeats.
+
+Set the threshold with the noise floor in mind: valve changeover contributes about **1 gallon per
+irrigation session**, so 5 gal/day sits clear of normal operation while still catching 0.0035 GPM.
+Quoting the implied rate in the message matters — "6 gallons" sounds trivial until it reads as a
+leak that never stops.
 
 ### The startup guard is not optional
 

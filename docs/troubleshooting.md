@@ -181,6 +181,63 @@ line reports `flow pin LOW (closed)` or `HIGH (open)`. LOW with no water moving 
 is parked — harmless. If it is LOW and *never* changes across several irrigation runs, then
 suspect the wiring or a failed-closed reed.
 
+## One phantom gallon immediately after a reboot
+
+**Symptom:** a session opens in the same instant as `Setup complete. Entering main loop.`,
+logging one gallon in zone 0 with `[pins: 1=0 2=0 3=0 4=0]` and pressure sitting at its idle
+value. Ninety seconds later a full all-zero report goes out and overwrites the retained data.
+
+**Cause:** the magnet was parked on the reed switch at boot, and the edge detector's previous
+level had not been seeded from the pin — so a line that was already LOW looked like a fresh
+falling edge on the first pass. Fixed by reading the pin at the end of `setup()`; the boot log
+now carries a `Flow input seeded LOW/HIGH` line recording what it found.
+
+**Distinguishing it from a real leak:** a phantom pulse is a single gallon at boot with pressure
+unchanged from idle. A real valve leak keeps accumulating and does not care that you just
+rebooted. If the seed line says `LOW` and no further gallons follow, nothing happened.
+
+**Repairing the damage:** a spurious report already sent is retained in MQTT, so it survives
+until the next real session overwrites it. Either wait for the next irrigation run or re-publish
+the topics by hand — there is nothing to fix in the device.
+
+Firmware from Ver 0.5 on also suppresses the report itself: a session that records no zone
+gallons and sub-threshold zone-0 flow publishes nothing but `valve_leak`, so retained data is no
+longer at risk from a stray pulse of any origin.
+
+## `valve_leak` keeps showing 1 gallon and no report ever arrives
+
+**Symptom:** `sensor.irrig_report_valve_leak_gallons` stays at 0, but its `gallons` attribute
+repeatedly reads 1, with a suppression line in the log each time and no per-zone report.
+
+**This is the slow-seep signature, and it is the one failure the leak threshold cannot catch.**
+One pulse is one gallon and a session ends after 90 s of silence, so a leak slower than about
+**0.67 GPM** never accumulates two gallons inside a single session. Each gallon becomes its own
+session and reports alone, permanently short of `MIN_LEAK_GALS`.
+
+Do not raise `MIN_LEAK_GALS` or lower it to 0 to chase this — the first hides real leaks and the
+second turns valve-changeover noise into alerts. The quantity that actually separates a seep from
+a stray pulse is **repetition**, which no single session can express.
+
+**This is now detected automatically.** The device publishes an odometer of valves-off gallons
+(`irrig_leak/report/valve_leak_total`) that survives session resets, and Home Assistant's
+`utility_meter` turns it into `sensor.irrig_valve_leak_daily` — gallons of valves-off flow today.
+`aut_irrig_seep_notify` alerts when that crosses `input_number.irrig_seep_gals_per_day_limit`,
+default 5 gallons. Cross-session state lives in Home Assistant, where the history already is; the
+device stays stateless between sessions by design.
+
+**To read the rate from the daily figure:** gallons ÷ 1440 gives GPM. 5 gal/day is 0.0035 GPM;
+72 gal/day is 0.05 GPM. The threshold sits well clear of the ~1 gallon per session that real
+valve-changeover noise contributes.
+
+**To confirm a seep by hand:** watch the `gallons` attribute over a few hours with the controller
+idle. A stray pulse happens once. A seep produces a fresh gallon on a roughly regular cadence, and
+the interval between them gives the rate directly.
+
+**If the daily figure looks stuck**, check that `valve_leak_total` is still updating — it
+republishes on every heartbeat precisely so a silent device is distinguishable from a system with
+no leak. A `last_updated` older than `HEARTBEAT_SECS` means the device is not reporting, not that
+there is nothing to report.
+
 ## Sessions are fine but reports never arrive
 
 The device measures with or without a network — accumulators are in RAM and flow detection does
