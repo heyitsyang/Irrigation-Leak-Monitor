@@ -1,6 +1,6 @@
 ed
 
-# Irrigation Leak Monitor
+# Irrigation Gusher Detector
 
 This is project monitors four irrigation zones for unusually high flow (GPM).
 - Interfaces with Home Assistant via MQTT
