@@ -1,4 +1,4 @@
-# Irrigation Leak Monitor
+# Irrigation Gusher Detector
 
 An ESP32-S3 that watches a single flow meter plumbed upstream of a four-zone irrigation valve
 manifold, attributes every gallon to whichever valve is energised at the time, and reports
@@ -7,7 +7,7 @@ per-zone volume, flow rate, pressure and run time to Home Assistant over MQTT.
 **Any flow measured while all four valves are off is a leaking valve.** That is the case this
 device exists to catch.
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/heyitsyang/Irrigation-Leak-Monitor)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/heyitsyang/Irrigation-Gusher-Detector)
 
 ## Why
 
@@ -65,8 +65,8 @@ leak case is classified on the device.
 ## Quick start
 
 ```bash
-git clone https://github.com/heyitsyang/Irrigation-Leak-Monitor.git
-cd Irrigation-Leak-Monitor
+git clone https://github.com/heyitsyang/Irrigation-Gusher-Detector.git
+cd Irrigation-Gusher-Detector
 ```
 
 Create `include/credentials.h` — it is deliberately not in the repo:
